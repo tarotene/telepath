@@ -25,6 +25,11 @@ inputs:
   install-libudev:
     description: 'Install libudev-dev and pkg-config (required by serialport crate on Linux)'
     default: 'false'
+  install-just:
+    description: >
+      Install the just task runner. Release builds do not use just, so
+      release-binaries.yml turns this off (one less download on every target).
+    default: 'true'
 
 runs:
   using: composite
@@ -44,7 +49,8 @@ runs:
         version: 1.0
 
     - name: Install just
-      uses: taiki-e/install-action@682e7d9e49c5e653d371fc6adbda67653461378a # v2
+      if: inputs.install-just == 'true'
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: just
 
