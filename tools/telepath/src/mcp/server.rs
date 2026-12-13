@@ -2,11 +2,11 @@ use crate::bridge::{self, BridgeError};
 use crate::codec::schema_to_json::named_type_to_json_schema;
 use postcard_schema::schema::owned::OwnedNamedType;
 use rmcp::model::{
-    AnnotateAble, CallToolRequestParams, CallToolResult, Content, GetPromptRequestParams,
-    GetPromptResult, InitializeResult, ListPromptsResult, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, PromptMessageRole, RawResource,
-    ReadResourceRequestParams, ReadResourceResult, ResourceContents, ServerCapabilities,
-    ServerInfo, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, InitializeResult, ListPromptsResult, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, Prompt, PromptArgument, PromptMessage,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, Role, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler};
@@ -72,7 +72,7 @@ impl<T> ServerHandler for TelepathMcpServer<T>
 where
     T: std::io::Read + std::io::Write + Send + 'static,
 {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         InitializeResult::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -106,7 +106,7 @@ where
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, ErrorData> {
+    ) -> Result<ReadResourceResponse, ErrorData> {
         if request.uri != "telepath://firmware/commands" {
             return Err(ErrorData::new(
                 rmcp::model::ErrorCode::METHOD_NOT_FOUND,
@@ -115,14 +115,15 @@ where
             ));
         }
         let json = commands_catalog_json(&self.tools);
-        Ok(ReadResourceResult::new(vec![
-            ResourceContents::TextResourceContents {
+        Ok(
+            ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
                 uri: request.uri,
                 mime_type: Some("application/json".into()),
                 text: json,
                 meta: None,
-            },
-        ]))
+            }])
+            .into(),
+        )
     }
 
     async fn list_prompts(
@@ -137,21 +138,23 @@ where
         &self,
         request: GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<GetPromptResult, ErrorData> {
-        render_prompt(&request.name, request.arguments.as_ref()).ok_or_else(|| {
-            ErrorData::new(
-                rmcp::model::ErrorCode::METHOD_NOT_FOUND,
-                format!("unknown prompt: {}", request.name),
-                None,
-            )
-        })
+    ) -> Result<GetPromptResponse, ErrorData> {
+        render_prompt(&request.name, request.arguments.as_ref())
+            .map(GetPromptResponse::from)
+            .ok_or_else(|| {
+                ErrorData::new(
+                    rmcp::model::ErrorCode::METHOD_NOT_FOUND,
+                    format!("unknown prompt: {}", request.name),
+                    None,
+                )
+            })
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         let matches: Vec<&ToolMeta> = self
             .tools
             .iter()
@@ -196,9 +199,7 @@ where
         })
         .map_err(bridge_to_mcp_error)?;
 
-        Ok(CallToolResult::success(vec![Content::text(
-            result.to_string(),
-        )]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(result.to_string())]).into())
     }
 }
 
@@ -211,8 +212,7 @@ fn build_tools(mut entries: Vec<SchemaEntry>) -> Result<Vec<ToolMeta>, HostError
     // names, which clients cannot disambiguate. Warn on stderr so the operator
     // is aware.
     {
-        let mut names: std::collections::HashMap<&str, Vec<u16>> =
-            std::collections::HashMap::new();
+        let mut names: std::collections::HashMap<&str, Vec<u16>> = std::collections::HashMap::new();
         for e in &entries {
             names.entry(&e.name).or_default().push(e.cmd_id);
         }
@@ -297,11 +297,10 @@ fn named_to_positional(
     Value::Array(arr)
 }
 
-pub fn firmware_commands_resource() -> rmcp::model::Resource {
-    RawResource::new("telepath://firmware/commands", "Discovered commands")
+pub fn firmware_commands_resource() -> Resource {
+    Resource::new("telepath://firmware/commands", "Discovered commands")
         .with_description("All #[command] functions discovered from the connected firmware via CDP")
         .with_mime_type("application/json")
-        .no_annotation()
 }
 
 fn commands_catalog_json(tools: &[ToolMeta]) -> String {
@@ -346,7 +345,7 @@ pub fn render_prompt(
 ) -> Option<GetPromptResult> {
     match name {
         "verify-board-alive" => Some(GetPromptResult::new(vec![PromptMessage::new_text(
-            PromptMessageRole::User,
+            Role::User,
             "Use the 'ping' tool to verify the firmware is alive. \
              The ping command takes no arguments and returns a 32-bit sentinel value. \
              Report success or failure and the value you received.",
@@ -362,7 +361,7 @@ pub fn render_prompt(
                 Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
             };
             Some(GetPromptResult::new(vec![PromptMessage::new_text(
-                PromptMessageRole::User,
+                Role::User,
                 format!(
                     "Call the Telepath command '{cmd}' with the following arguments: {args}. \
                      Report the result value or any error that occurs.",

@@ -112,7 +112,7 @@ async fn serial_pty_mcp_ping_round_trip() {
     let text = result
         .content
         .iter()
-        .find_map(|c| c.raw.as_text().map(|t| t.text.clone()))
+        .find_map(|c| c.as_text().map(|t| t.text.clone()))
         .expect("ping result must contain a text content item");
 
     assert_eq!(

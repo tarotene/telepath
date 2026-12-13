@@ -3,7 +3,7 @@
 mod helpers;
 
 use helpers::{make_pair, spawn_fw};
-use rmcp::model::PromptMessageRole;
+use rmcp::model::Role;
 use rmcp::ServerHandler;
 use telepath::mcp::server::{firmware_commands_resource, render_prompt, static_prompts};
 use telepath::TelepathMcpServer;
@@ -137,7 +137,7 @@ fn call_command_prompt_has_required_name_arg() {
 fn render_verify_board_alive_returns_user_message() {
     let result = render_prompt("verify-board-alive", None).expect("prompt must exist");
     assert_eq!(result.messages.len(), 1);
-    assert_eq!(result.messages[0].role, PromptMessageRole::User);
+    assert_eq!(result.messages[0].role, Role::User);
 }
 
 // ---------------------------------------------------------------------------
@@ -152,7 +152,7 @@ fn render_call_command_interpolates_arguments() {
 
     let result = render_prompt("call-command", Some(args_map)).expect("prompt must exist");
     let text = match &result.messages[0].content {
-        rmcp::model::PromptMessageContent::Text { text } => text.clone(),
+        rmcp::model::ContentBlock::Text(t) => t.text.clone(),
         other => panic!("expected text content, got {:?}", other),
     };
     assert!(
@@ -170,7 +170,7 @@ fn render_call_command_accepts_json_array_args() {
 
     let result = render_prompt("call-command", Some(args_map)).expect("prompt must exist");
     let text = match &result.messages[0].content {
-        rmcp::model::PromptMessageContent::Text { text } => text.clone(),
+        rmcp::model::ContentBlock::Text(t) => t.text.clone(),
         other => panic!("expected text content, got {:?}", other),
     };
     assert!(
@@ -187,7 +187,7 @@ fn render_call_command_accepts_json_array_args() {
 fn render_call_command_uses_placeholder_when_no_args() {
     let result = render_prompt("call-command", None).expect("prompt must exist");
     let text = match &result.messages[0].content {
-        rmcp::model::PromptMessageContent::Text { text } => text.clone(),
+        rmcp::model::ContentBlock::Text(t) => t.text.clone(),
         other => panic!("expected text content, got {:?}", other),
     };
     assert!(
