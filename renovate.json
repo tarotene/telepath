@@ -31,8 +31,7 @@
   },
   "github-actions": {
     "enabled": true,
-    "pinDigests": true,
-    "managerFilePatterns": ["/\\.github/workflows/[^/]+\\.ya?ml$/"]
+    "pinDigests": true
   },
   "packageRules": [
     {

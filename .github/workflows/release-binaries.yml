@@ -1,156 +1,182 @@
 name: Release binaries
 
+# Builds the `telepath` CLI for four targets, attests each archive, attaches the
+# archives and their .sha256 files to a DRAFT GitHub Release, then publishes it.
+#
 # Called in two ways:
 #
-#   1. workflow_call (from release-plz.yml, after release-plz creates a draft release):
-#      Builds 4 prebuilt binaries, attaches them to the draft GitHub Release for `tag`,
-#      then the `publish` job calls `gh release edit --draft=false` to publish the release
-#      with all assets already attached before the immutable lock is applied.
+#   1. workflow_call (from release-plz.yml, after release-plz creates the draft release
+#      for `tag`): build → attest → upload to the draft → publish with release notes.
 #
-#   2. workflow_dispatch (manual, dry-run or backfill):
-#      - `tag` left blank → build only, upload as workflow artifacts (dry-run, no release touched).
-#      - `tag` set to an existing tag → build and attach to that release, then publish it.
-#        Use this to backfill binaries for a mutable release or to retry after a failure.
+#   2. workflow_dispatch (manual):
+#      - `tag` blank → dry-run: build HEAD of the dispatched ref, upload the archives as
+#        workflow artifacts, touch no release.
+#      - `tag` set, `dry-run` false → backfill: build the tag's source, attest, attach to
+#        that (draft) release and publish it. Use this to retry after a failure.
+#      - `tag` set, `dry-run` true → build the tag's source as a dry-run (no attestation,
+#        no release touched). Use this to rehearse a backfill before running it.
 #
-# Why not `release: published`?
-#   GitHub marks a published release as immutable immediately on publication.
-#   Uploading assets via `gh release upload` after the release is published would fail with
-#   HTTP 422 ("Cannot upload assets to an immutable release.").  The draft→publish approach
-#   avoids this: assets are attached while the release is still a draft (mutable), and the
-#   release is published (and locked) only after all four builds succeed.
+# Two checkouts: the workflow side (`github.sha`, the dispatched ref) supplies the local
+# composite action and the CHANGELOG used for release notes; `src/` holds the source being
+# built (the tag, or the same commit for an untagged dry-run). Building an old tag therefore
+# still uses today's toolchain setup, not the one frozen into the tag.
+#
+# Why draft → publish instead of `release: published`?
+#   The repository uses immutable releases: once published, assets and tag are locked and
+#   `gh release upload` fails with HTTP 422. Only the title and notes stay editable. So every
+#   asset (archives, checksums) is attached while the release is still a draft, and the
+#   release is published only after all four builds succeed. Never published without assets.
 
 on:
   workflow_call:
     inputs:
       tag:
-        description: 'Git tag to build and attach to (e.g. v0.2.3). Required for release upload.'
+        description: 'Git tag to build and attach to (e.g. v0.2.5).'
         required: true
         type: string
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Git tag to build and attach to (e.g. v0.1.0). Leave blank for dry-run (artifact only).'
+        description: 'Git tag to build and attach to (e.g. v0.2.4). Blank = dry-run of the dispatched ref.'
         required: false
         type: string
         default: ''
+      dry-run:
+        description: 'Build only (artifacts), even when a tag is given. No attestation, no release change.'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
+  # true when this run must not touch the release (no tag, or dry-run requested).
+  DRY_RUN: ${{ inputs.tag == '' || inputs.dry-run == true }}
 
 jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write      # gh release upload
+      id-token: write      # actions/attest (Sigstore OIDC)
+      attestations: write  # actions/attest
     strategy:
       fail-fast: false
       matrix:
+        # Runners are pinned to OS versions, never `-latest`: the Linux runner decides the
+        # glibc floor of the shipped binary (ubuntu-22.04 → glibc 2.35), and a silent
+        # `-latest` migration would raise it without notice.
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-            archive: tar.gz
+            runner: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-            archive: tar.gz
+            runner: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
-            runner: macos-14
-            archive: tar.gz
+            runner: macos-26
           - target: x86_64-pc-windows-msvc
-            runner: windows-latest
-            archive: zip
+            runner: windows-2025
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Checkout workflow ref (actions, tooling)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Check out the exact tag being released (or HEAD for untargeted dispatch).
+          persist-credentials: false
+
+      - name: Checkout source to build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
           ref: ${{ inputs.tag || github.sha }}
-          fetch-depth: 0
+          path: src
           persist-credentials: false
 
       - uses: ./.github/actions/rust-setup
         with:
           targets: ${{ matrix.target }}
           cache-key: release-binaries-${{ matrix.target }}
-          cache-workspaces: tools/telepath
+          cache-workspaces: src/tools/telepath
+          install-just: 'false'
 
-      - name: Build (release, default features)
-        working-directory: tools/telepath
-        shell: bash
-        run: cargo build --release --target ${{ matrix.target }} --locked
+      # Always a dry-run here: the action builds, archives and checksums, and we upload
+      # ourselves below only after the attestation exists — no asset reaches the draft
+      # without provenance.
+      - name: Build, archive and checksum
+        id: build
+        uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
+        with:
+          bin: telepath
+          target: ${{ matrix.target }}
+          manifest-path: src/tools/telepath/Cargo.toml
+          locked: true
+          archive: telepath-$target
+          leading-dir: true
+          include: src/LICENSE-MIT,src/LICENSE-APACHE,src/tools/telepath/README.md
+          checksum: sha256
+          ref: refs/tags/${{ inputs.tag || 'dry-run' }}
+          dry-run: true
+          dry-run-intended: true
 
-      - name: Stage archive contents
-        id: stage
-        shell: bash
-        working-directory: tools/telepath
-        run: |
-          set -euo pipefail
-          name="telepath-${{ matrix.target }}"
-          staging="${RUNNER_TEMP}/${name}"
-          mkdir -p "$staging"
-          if [[ "${{ matrix.target }}" == *windows* ]]; then
-            cp "target/${{ matrix.target }}/release/telepath.exe" "$staging/"
-          else
-            cp "target/${{ matrix.target }}/release/telepath" "$staging/"
-          fi
-          cp ../../LICENSE-MIT "$staging/"
-          cp ../../LICENSE-APACHE "$staging/"
-          cp README.md "$staging/"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          echo "staging=$staging" >> "$GITHUB_OUTPUT"
-
-      - name: Archive (tar.gz)
-        if: matrix.archive == 'tar.gz'
-        shell: bash
-        run: |
-          cd "${{ runner.temp }}"
-          tar czf "${{ steps.stage.outputs.name }}.tar.gz" "${{ steps.stage.outputs.name }}"
-
-      - name: Archive (zip)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          Compress-Archive `
-            -Path "${{ steps.stage.outputs.staging }}\*" `
-            -DestinationPath "${{ runner.temp }}\${{ steps.stage.outputs.name }}.zip"
-
-      - name: Upload to GitHub Release (draft)
-        if: inputs.tag != ''
+      - name: Collect asset paths
+        id: assets
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCHIVE: ${{ steps.build.outputs.tar || steps.build.outputs.zip }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
         run: |
-          asset="${RUNNER_TEMP}/${{ steps.stage.outputs.name }}.${{ matrix.archive }}"
-          gh release upload "${{ inputs.tag }}" "$asset" --clobber
+          set -euo pipefail
+          test -f "$ARCHIVE" && test -f "$SHA256"
+          {
+            echo "archive=$ARCHIVE"
+            echo "sha256=$SHA256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        if: env.DRY_RUN != 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.assets.outputs.archive }}
+
+      - name: Upload to GitHub Release (draft)
+        if: env.DRY_RUN != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          ARCHIVE: ${{ steps.assets.outputs.archive }}
+          SHA256: ${{ steps.assets.outputs.sha256 }}
+        run: gh release upload "$TAG" "$ARCHIVE" "$SHA256" --clobber
 
       - name: Upload as workflow artifact (dry-run)
-        if: inputs.tag == ''
+        if: env.DRY_RUN == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ steps.stage.outputs.name }}
-          path: ${{ runner.temp }}/${{ steps.stage.outputs.name }}.${{ matrix.archive }}
+          name: telepath-${{ matrix.target }}
+          path: |
+            ${{ steps.assets.outputs.archive }}
+            ${{ steps.assets.outputs.sha256 }}
           if-no-files-found: error
           retention-days: 7
 
   # Publishes the draft GitHub Release after all four builds have attached their assets.
-  # Only runs when a tag is provided (i.e. not a dry-run dispatch).
-  # On failure the release stays as a draft — it is never published without assets.
-  # Recovery: re-run with `gh workflow run release-binaries.yml -f tag=<tag>`.
+  # On failure the release stays a draft — it is never published without assets.
+  # Recovery: `gh workflow run release-binaries.yml -f tag=<tag>`.
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
     needs: [build]
-    if: inputs.tag != ''
+    if: inputs.tag != '' && inputs.dry-run != true
     permissions:
       contents: write
     steps:
       - name: Publish draft release
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          gh release edit "${{ inputs.tag }}" --draft=false
+          TAG: ${{ inputs.tag }}
+        run: gh release edit "$TAG" --draft=false
