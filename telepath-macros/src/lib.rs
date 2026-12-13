@@ -137,7 +137,7 @@ fn expand_command(
             "#[command] does not support async fn",
         ));
     }
-    if let Some(tok) = &func.sig.unsafety {
+    if let syn::Safety::Unsafe(tok) = &func.sig.safety {
         return Err(syn::Error::new_spanned(
             tok,
             "#[command] does not support unsafe fn",
