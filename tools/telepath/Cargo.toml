@@ -60,6 +60,9 @@ rmcp            = { version = "3", features = ["client", "transport-child-proces
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
 pkg-fmt = "tgz"
+# Every archive (tar.gz and zip) has one leading directory named like the archive
+# (release-binaries.yml: upload-rust-binary-action `leading-dir: true`).
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
 
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"

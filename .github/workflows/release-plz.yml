@@ -4,8 +4,10 @@
 #
 # Jobs:
 #   - release-plz-pr: opens/updates the `chore: release vX.Y.Z` PR (workspace
-#     version bump, CHANGELOG entry, `release` label) and then bumps the
-#     workspace-excluded crates onto the same PR branch.
+#     version bump, `release` label), then commits the workspace-excluded crate
+#     bumps and the git-cliff CHANGELOG section onto the same PR branch. Runs
+#     after release-plz-release so it never sees a version that is about to be
+#     published (otherwise it re-opens a PR for the version just released).
 #   - release-plz-release: after the release PR merges, publishes to crates.io
 #     (Trusted Publishing / OIDC) and creates a draft GitHub Release.
 #   - release-binaries: calls release-binaries.yml to attach prebuilt binaries
@@ -41,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       # The vX.Y.Z tag created for the telepath-wire crate, if any.  Empty when no new
-      # workspace crate release was produced (e.g. host-pty-server-only run).
+      # workspace release was produced.
       tag: ${{ steps.extract-tag.outputs.tag }}
     permissions:
       contents: write
@@ -72,10 +74,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
 
-      # Extract the vX.Y.Z tag for telepath-wire so the release-binaries job can
-      # reference it.  host-pty-server produces a git-only release (no crates.io publish)
-      # with a different tag format; we select telepath-wire specifically to get the
-      # canonical workspace tag.
+      # Extract the vX.Y.Z tag for telepath-wire (the canonical tag owner) so the
+      # release-binaries job and the tools/telepath publish can key off it.
       - id: extract-tag
         if: ${{ steps.release-plz.outputs.releases != '' && steps.release-plz.outputs.releases != '[]' }}
         env:
@@ -85,16 +85,6 @@ jobs:
             | jq -r '.[] | select(.package_name == "telepath-wire") | .tag // empty')
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
-      # host-pty-server (publish=false) produces a git-only release that appears in
-      # the releases output. Skip tools/telepath publishing for git-only releases.
-      - id: gate
-        if: ${{ steps.release-plz.outputs.releases != '' && steps.release-plz.outputs.releases != '[]' }}
-        env:
-          RELEASES: ${{ steps.release-plz.outputs.releases }}
-        run: |
-          count=$(echo "$RELEASES" | jq '[.[] | select(.package_name != "host-pty-server")] | length')
-          echo "should_publish_tools=$([ "$count" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
       # tools/telepath is excluded from the root workspace and is not managed by
       # release-plz; publish it manually after the workspace crates are live.
       # release-plz performs its own OIDC exchange internally and does not expose
@@ -102,11 +92,11 @@ jobs:
       # rust-lang/crates-io-auth-action for this publish step.
       - name: Authenticate to crates.io for tools/telepath
         id: auth
-        if: ${{ steps.gate.outputs.should_publish_tools == 'true' }}
+        if: ${{ steps.extract-tag.outputs.tag != '' }}
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish tools/telepath to crates.io
-        if: ${{ steps.gate.outputs.should_publish_tools == 'true' }}
+        if: ${{ steps.extract-tag.outputs.tag != '' }}
         working-directory: tools/telepath
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
@@ -123,9 +113,13 @@ jobs:
           cargo publish --allow-dirty
 
   # Opens / updates the release PR on every push to main.
-  # Concurrency: cancel in-flight PR-update runs but never cancel a release run.
+  # needs: release-plz-release — on the push that merges a release PR, the release job
+  # publishes vX.Y.Z; running in parallel, this job saw the registry before the publish
+  # and opened a second "release vX.Y.Z" PR (#271). Serialising removes that race.
+  # Concurrency: queue PR-update runs; never cancel one mid-way.
   release-plz-pr:
     name: Release-plz PR
+    needs: [release-plz-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -155,6 +149,11 @@ jobs:
           # every push that changes dependencies.
           install-libudev: 'true'
 
+      - name: Install git-cliff
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: git-cliff
+
       - id: release-plz
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5
         with:
@@ -162,18 +161,20 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
 
-      # Automatically bump the two excluded crates (tools/telepath and
-      # examples/nrf52840-ping) to match the version that release-plz wrote
-      # into the workspace Cargo.toml on the release PR branch.
+      # Completes the release PR branch with what release-plz cannot produce:
+      #   1. the two excluded crates (tools/telepath, examples/nrf52840-ping) bumped
+      #      to the version release-plz wrote into the workspace Cargo.toml;
+      #   2. the CHANGELOG.md section for that version, generated by git-cliff from
+      #      every commit since the last tag (`just changelog`).
       #
       # Commits via the GitHub API (not git push) so the resulting commit is
       # verified (signed by GitHub), matching the verification level of
       # release-plz's own commits on the same branch.
       #
-      # Idempotent: exits without a commit if the excluded crates are already
-      # at the target version (handles re-runs after force-updates by
-      # release-plz, which regenerates the PR branch from scratch).
-      - name: Bump excluded crates on release PR
+      # Idempotent: the CHANGELOG is always rebuilt from origin/main's copy, and no
+      # commit is made when the branch already has exactly that content (re-runs
+      # after release-plz force-updates the PR branch converge to the same tree).
+      - name: Prepare release PR (excluded crates + CHANGELOG)
         if: ${{ steps.release-plz.outputs.pr != '' }}
         env:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
@@ -183,7 +184,7 @@ jobs:
           PR_JSON='${{ steps.release-plz.outputs.pr }}'
           BRANCH=$(echo "$PR_JSON" | jq -r '.head_branch // empty')
           if [ -z "$BRANCH" ]; then
-            echo "No release PR branch found in output; skipping bump-excluded."
+            echo "No release PR branch found in output; skipping."
             exit 0
           fi
 
@@ -201,20 +202,15 @@ jobs:
             | jq -r '.packages[] | select(.name=="telepath-wire") | .version')
           echo "Target version: $VERSION"
 
-          # Check whether excluded crates already match — skip if they do.
-          TOOLS_VER=$(grep -m1 '^version = ' tools/telepath/Cargo.toml \
-                      | sed 's/version = "\(.*\)"/\1/')
-          PING_VER=$(grep -m1 '^version = ' examples/nrf52840-ping/Cargo.toml \
-                     | sed 's/version = "\(.*\)"/\1/')
-          if [ "$TOOLS_VER" = "$VERSION" ] && [ "$PING_VER" = "$VERSION" ]; then
-            echo "Excluded crates already at $VERSION; nothing to commit."
-            exit 0
-          fi
-
           just bump-excluded "$VERSION"
 
+          # Rebuild the CHANGELOG from main's copy so a re-run never stacks a
+          # second section on top of the one a previous run committed.
+          git show origin/main:CHANGELOG.md > CHANGELOG.md
+          just changelog "$VERSION"
+
           if git diff --quiet; then
-            echo "No changes after bump-excluded; nothing to commit."
+            echo "Release PR branch already complete for $VERSION; nothing to commit."
             exit 0
           fi
 
@@ -230,8 +226,8 @@ jobs:
           BASE_TREE=$(gh api "repos/${REPO}/git/commits/${HEAD_SHA}" \
             --jq '.tree.sha')
 
-          # 3. Build a new tree containing the four changed files (Cargo.toml and
-          # Cargo.lock for each excluded crate).  Including the lockfiles prevents
+          # 3. Build a new tree containing the five prepared files (CHANGELOG.md, and
+          # Cargo.toml and Cargo.lock for each excluded crate).  Including the lockfiles prevents
           # them from going stale after a version bump — without this, any `cargo`
           # invocation inside those directories would regenerate the lockfile and
           # produce an unexpected diff in contributors' working trees.
@@ -242,7 +238,10 @@ jobs:
             --rawfile tools_lock   tools/telepath/Cargo.lock \
             --rawfile ping_content examples/nrf52840-ping/Cargo.toml \
             --rawfile ping_lock    examples/nrf52840-ping/Cargo.lock \
+            --rawfile changelog    CHANGELOG.md \
             '{base_tree: $base_tree, tree: [
+               {path: "CHANGELOG.md",
+                mode: "100644", type: "blob", content: $changelog},
                {path: "tools/telepath/Cargo.toml",
                 mode: "100644", type: "blob", content: $tools_content},
                {path: "tools/telepath/Cargo.lock",
@@ -259,7 +258,7 @@ jobs:
 
           # 4. Create the commit — GitHub signs it automatically.
           COMMIT_PAYLOAD=$(jq -n \
-            --arg msg "chore(release): bump excluded crates to ${VERSION}" \
+            --arg msg "chore(release): bump excluded crates and changelog for ${VERSION}" \
             --arg tree "$NEW_TREE" \
             --arg parent "$HEAD_SHA" \
             '{message: $msg, tree: $tree, parents: [$parent]}')

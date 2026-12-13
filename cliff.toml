@@ -1,0 +1,71 @@
+# git-cliff configuration — the single source of CHANGELOG.md and of every
+# GitHub Release body (docs/releasing.md § Changelog and release notes).
+#
+# Telepath uses unified versioning: one vX.Y.Z tag covers the whole repository,
+# including the workspace-excluded crates (tools/telepath, examples/nrf52840-ping).
+# So the changelog is generated per tag range over ALL paths, not per package —
+# release-plz's per-package changelog wrote one section per crate into the shared
+# file (three `## [0.2.4]` sections) and never saw the excluded crates.
+#
+# Usage (see Justfile):
+#   just changelog 0.2.5       # prepend the unreleased range as `## [0.2.5]`
+#   just release-notes 0.2.5   # print that section (GitHub Release body)
+#   git cliff -o CHANGELOG.md  # do NOT: the file keeps a hand-written preamble
+
+[changelog]
+# The preamble lives in CHANGELOG.md itself, above the
+# `<!-- BEGIN GENERATED: git-cliff (cliff.toml) -->` line; `just changelog` inserts
+# generated sections right below it. The BEGIN/END GENERATED pair also tells
+# prose tooling (ja-polish) that the region mirrors commit subjects verbatim.
+header = ""
+body = """
+{% if version %}\
+## [{{ version | trim_start_matches(pat="v") }}]\
+{%- if previous and previous.version %}(https://github.com/tarotene/telepath/compare/{{ previous.version }}..{{ version }}){% endif %} — {{ timestamp | date(format="%Y-%m-%d") }}
+{% else %}\
+## [Unreleased]
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim | upper_first }}
+
+{% for commit in commits %}\
+- {% if commit.breaking %}**[BREAKING]** {% endif %}\
+{% if commit.scope %}**{{ commit.scope }}**: {% endif %}\
+{{ commit.message | split(pat="\n") | first | trim | upper_first }}
+{% endfor %}\
+{% endfor %}
+"""
+footer = ""
+# Not trimmed: each section must end with one blank line so that sections
+# concatenate (and get inserted by `just changelog`) with a blank line between them.
+trim = false
+
+[git]
+conventional_commits = true
+# Keep non-conventional history (pre-convention commits such as #92) under "Other".
+filter_unconventional = false
+split_commits = false
+# A breaking change is always listed, even when its type would be skipped.
+protect_breaking_commits = true
+filter_commits = false
+tag_pattern = "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+topo_order = false
+sort_commits = "oldest"
+commit_preprocessors = [
+  # Squash merges end with "(#123)": turn it into exactly one PR link.
+  { pattern = '\(#([0-9]+)\)', replace = "([#${1}](https://github.com/tarotene/telepath/pull/${1}))" },
+]
+# The <!-- N --> prefixes fix the section order; `striptags` removes them.
+# chore and ci are omitted, matching cog.toml (omit_from_changelog = true).
+commit_parsers = [
+  { message = "^chore: release", skip = true },
+  { message = "^chore\\(release\\)", skip = true },
+  { message = "^feat", group = "<!-- 0 -->Added" },
+  { message = "^fix", group = "<!-- 1 -->Fixed" },
+  { message = "^perf", group = "<!-- 2 -->Performance" },
+  { message = "^refactor", group = "<!-- 3 -->Changed" },
+  { message = "^docs", group = "<!-- 4 -->Documentation" },
+  { message = "^chore", skip = true },
+  { message = "^ci", skip = true },
+  { message = ".*", group = "<!-- 5 -->Other" },
+]

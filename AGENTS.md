@@ -190,16 +190,25 @@ one does are described in the header comment of the release-plz workflow.
 
 1. Merge any PR whose commits include `feat:`, `fix:`, `perf:`, or `refactor:` prefixes.
 2. release-plz opens a `chore: release vX.Y.Z` PR automatically (version bump,
-   changelog entry, `release` label) and bumps the workspace-excluded crates onto
-   the same PR branch. **No manual action is required.**
+   `release` label); the same job then commits the workspace-excluded crate bumps
+   and the git-cliff CHANGELOG section onto the PR branch. **No manual action is required.**
 3. Review and merge the release PR.
-4. release-plz creates a **draft** GitHub Release for the unified workspace
-   version; the binaries workflow attaches the prebuilt binaries and then
-   publishes it. The release stays a draft if that step fails.
+4. release-plz publishes to crates.io and creates a **draft** GitHub Release for
+   the unified version; the binaries workflow attaches the prebuilt binaries with
+   their `.sha256` files and build-provenance attestations, then publishes the
+   release with the CHANGELOG section as its body. The release stays a draft if
+   any step fails.
 
-Recovery, retrigger, version override, GitHub App token setup, and Trusted
-Publishing (including the one-time manual bootstrap MUST for a new publishable
-crate) are in [`docs/releasing.md`](docs/releasing.md).
+- `CHANGELOG.md` sections MUST NOT be edited by hand; they are generated from the
+  commit history by git-cliff (`cliff.toml`). Commit messages are therefore the
+  release notes — write the subject for a reader of the changelog.
+- Release workflow runners MUST be pinned to OS versions (no `-latest`); the Linux
+  runner sets the glibc floor of the shipped binaries.
+
+Recovery, retrigger, version override, changelog regeneration and release-body
+backfill, GitHub App token setup, and Trusted Publishing (including the one-time
+manual bootstrap MUST for a new publishable crate) are in
+[`docs/releasing.md`](docs/releasing.md).
 
 #### Release scheduling model (hybrid)
 
