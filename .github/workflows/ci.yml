@@ -158,13 +158,22 @@ jobs:
           cache-key: host-stable
           install-libudev: 'true'
 
-      - name: Assert no Cargo manifest warnings
+      # `cargo metadata` (the previous check) never runs cargo's lint pass, so
+      # manifest lints such as `unused_workspace_package_fields` and
+      # `unused_workspace_dependencies` went unnoticed in every run. Check the
+      # warnings of a real build instead. rustc warnings are caught too (clippy
+      # below denies them anyway). `--color never`: CARGO_TERM_COLOR=always would
+      # prefix each line with escape codes and `^warning:` would never match.
+      - name: Assert no Cargo warnings
         if: steps.guard.outputs.run == 'true'
         run: |
-          out=$(cargo metadata --locked --format-version=1 2>&1 >/dev/null || true)
-          if echo "$out" | grep -qE "^warning:"; then
-            echo "$out" | grep -E "^warning:"
-            echo "::error::Cargo manifest emitted warnings (will become hard errors in a future Cargo release)."
+          log="$RUNNER_TEMP/cargo-check.log"
+          if ! cargo check --workspace --locked --all-targets --color never 2> "$log"; then
+            cat "$log"
+            exit 1
+          fi
+          if grep -E "^warning:" "$log"; then
+            echo "::error::cargo emitted warnings (manifest lints become hard errors in a future Cargo release)."
             exit 1
           fi
 
