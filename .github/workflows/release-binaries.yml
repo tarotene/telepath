@@ -17,9 +17,10 @@ name: Release binaries
 #        no release touched). Use this to rehearse a backfill before running it.
 #
 # Two checkouts: the workflow side (`github.sha`, the dispatched ref) supplies the local
-# composite action and the CHANGELOG used for release notes; `src/` holds the source being
-# built (the tag, or the same commit for an untagged dry-run). Building an old tag therefore
-# still uses today's toolchain setup, not the one frozen into the tag.
+# composite action and the CHANGELOG.md whose section becomes the release notes; `src/`
+# holds the source being built (the tag, or the same commit for an untagged dry-run).
+# Building an old tag therefore still uses today's toolchain setup, not the one frozen
+# into the tag.
 #
 # Why draft → publish instead of `release: published`?
 #   The repository uses immutable releases: once published, assets and tag are locked and
@@ -173,10 +174,27 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Publish draft release
+      # The workflow ref's CHANGELOG is the source of the notes: on a normal release it
+      # is the release commit itself; on a backfill dispatched from main it is main's
+      # (corrected) copy, not the one frozen into the old tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install just
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: just
+
+      - name: Publish draft release with notes from CHANGELOG.md
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
-        run: gh release edit "$TAG" --draft=false
+        run: |
+          set -euo pipefail
+          # Fails (and leaves the draft unpublished) when CHANGELOG.md has no section
+          # for this version — a release is never published with empty notes.
+          just release-notes "${TAG#v}" > "$RUNNER_TEMP/notes.md"
+          gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md" --draft=false
