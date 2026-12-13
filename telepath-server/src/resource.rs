@@ -73,9 +73,9 @@ impl ResourceRegistry {
         // This also acts as a runtime backstop for compile-time dedup checks in
         // the proc-macro that may miss type aliases or differently-spelled paths.
         let id = TypeId::of::<T>();
-        for i in 0..self.count {
+        for slot in self.entries.iter().take(self.count) {
             // SAFETY: entries[0..count] are initialised by insert().
-            let entry = unsafe { self.entries[i].assume_init_ref() };
+            let entry = unsafe { slot.assume_init_ref() };
             if entry.type_id == id {
                 panic!("duplicate resource type: each resource type may appear at most once");
             }
@@ -136,9 +136,9 @@ impl ResourceRegistry {
     /// - Dispatch is single-threaded (one shim runs at a time).
     pub fn get_ptr<T: 'static>(&self) -> Option<*mut T> {
         let id = TypeId::of::<T>();
-        for i in 0..self.count {
+        for slot in self.entries.iter().take(self.count) {
             // SAFETY: entries[0..count] are initialised by insert().
-            let entry = unsafe { self.entries[i].assume_init_ref() };
+            let entry = unsafe { slot.assume_init_ref() };
             if entry.type_id == id {
                 // SAFETY: offset was recorded by insert(); UnsafeCell allows
                 // interior mutation through a shared reference.
